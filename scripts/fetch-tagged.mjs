@@ -21,11 +21,23 @@
 
 import { writeFile, readFile, mkdir, readdir, unlink, stat } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  TokenError,
+  cleanSecret,
+  describeTokenFailure,
+  hostForTokenKind,
+  tokenKind,
+  tokenShapeError,
+} from './ig-token.mjs';
 
-const TOKEN = process.env.IG_TOKEN;
-const USER_ID = process.env.IG_USER_ID;
-const HOST = process.env.GRAPH_HOST || 'graph.instagram.com';
-const VERSION = process.env.GRAPH_VERSION || 'v21.0';
+const cleanedToken = cleanSecret(process.env.IG_TOKEN);
+const cleanedUser = cleanSecret(process.env.IG_USER_ID);
+const cleanedHost = cleanSecret(process.env.GRAPH_HOST || '');
+
+const TOKEN = cleanedToken.value;
+const USER_ID = cleanedUser.value;
+const HOST = cleanedHost.value || 'graph.instagram.com';
+const VERSION = (process.env.GRAPH_VERSION || 'v21.0').trim();
 const FULL_SYNC = process.env.IG_FULL_SYNC === '1';
 
 const PAGE_SIZE = 1;
@@ -52,8 +64,16 @@ const FIELDS = [
   'children{media_url,thumbnail_url,media_type}',
 ].join(',');
 
+function redact(text) {
+  let out = String(text ?? '');
+  const raw = process.env.IG_TOKEN;
+  if (TOKEN) out = out.split(TOKEN).join('[token]');
+  if (raw && raw !== TOKEN) out = out.split(raw).join('[token]');
+  return out;
+}
+
 function die(msg) {
-  console.error(`\n✗ ${msg}\n`);
+  console.error(`\n✗ ${redact(msg)}\n`);
   process.exit(1);
 }
 
@@ -61,8 +81,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-if (!TOKEN) die('IG_TOKEN is not set. Add it as a repository secret.');
-if (!USER_ID) die('IG_USER_ID is not set. Add it as a repository secret.');
+if (cleanedToken.missing) die('IG_TOKEN is not set. Add it as a repository secret.');
+if (cleanedUser.missing) die('IG_USER_ID is not set. Add it as a repository secret.');
+const tokenShape = tokenShapeError(TOKEN);
+if (tokenShape) die(tokenShape);
+if (!USER_ID) die('IG_USER_ID is empty after removing whitespace and quotes. Re-save the numeric user id.');
+if (HOST !== 'graph.instagram.com' && HOST !== 'graph.facebook.com') {
+  die(`GRAPH_HOST must be graph.instagram.com or graph.facebook.com. Got "${HOST}".`);
+}
+const TOKEN_KIND = tokenKind(TOKEN);
 
 /** Pull the shortcode out of a permalink: .../p/ABC123/ -> ABC123 */
 function shortcode(permalink, fallback) {
@@ -89,27 +116,49 @@ async function exists(p) {
 }
 
 /**
- * Extends the token's 60-day life. Only the Instagram-login flow supports this;
- * Facebook page tokens don't expire the same way, so failure here isn't fatal.
+ * Instagram Login tokens (IG…) are refreshed on graph.instagram.com.
+ * Facebook Login tokens (EAA…) do not use that endpoint: page tokens do not
+ * expire, and user tokens can only be extended with the app secret.
+ * Refresh follows the token prefix, not GRAPH_HOST.
  */
 async function refreshToken() {
-  if (HOST !== 'graph.instagram.com') {
-    console.log('· Skipping token refresh (not an Instagram-login token).');
+  if (TOKEN_KIND !== 'instagram-login') {
+    if (TOKEN_KIND === 'facebook-login') {
+      console.log('· Facebook Login token (EAA…). Not calling ig_refresh_token; that only refreshes Instagram Login tokens (IG…).');
+      console.log('· Page tokens do not expire. User tokens last about 60 days and can only be extended with the Meta app id and app secret (fb_exchange_token), which this workflow does not have.');
+    } else if (TOKEN_KIND === 'facebook-app') {
+      console.log('· App token detected. App tokens are not refreshed here and cannot read tagged media. Use an Instagram Login token or a Facebook user/page token.');
+    } else {
+      console.log('· Token prefix is neither IG (Instagram Login) nor EAA (Facebook Login), so it was not refreshed.');
+    }
+    const expected = hostForTokenKind(TOKEN_KIND);
+    if (expected && expected !== HOST) {
+      console.log(`· GRAPH_HOST is ${HOST}, which does not match this token type. Tagged reads for it belong on ${expected}.`);
+    }
     return;
   }
+
+  console.log('· Instagram Login token. Refreshing via graph.instagram.com ig_refresh_token.');
   try {
-    const url = new URL(`https://${HOST}/refresh_access_token`);
+    const url = new URL('https://graph.instagram.com/refresh_access_token');
     url.searchParams.set('grant_type', 'ig_refresh_token');
     url.searchParams.set('access_token', TOKEN);
     const res = await fetch(url);
-    const body = await res.json();
+    const body = await res.json().catch(() => ({}));
     if (!res.ok || !body.access_token) {
-      console.log(`· Token refresh skipped: ${body?.error?.message || res.status}`);
+      const problem = describeTokenFailure(body?.error || {});
+      if (problem) throw new TokenError(problem.kind, `Token refresh: ${problem.text}`);
+      console.log(`· Instagram token refresh failed (non-fatal): ${redact(body?.error?.message || res.status)}. Continuing with the current token.`);
       return;
     }
-    console.log(`· Token refreshed, valid ~${Math.round((body.expires_in || 0) / 86400)} more days.`);
+    const days = Math.round((body.expires_in || 0) / 86400);
+    console.log(`· Instagram Login token refreshed, about ${days} days of life reported.`);
+    if (body.access_token !== TOKEN) {
+      console.log('· Meta issued a different token string. It is not printed here, and this job cannot update the IG_TOKEN secret, so the stored secret is unchanged and keeps its original expiry.');
+    }
   } catch (e) {
-    console.log(`· Token refresh failed (non-fatal): ${e.message}`);
+    if (e instanceof TokenError) throw e;
+    console.log(`· Instagram token refresh failed (non-fatal): ${redact(e.message)}`);
   }
 }
 
@@ -123,8 +172,8 @@ async function refreshToken() {
  * requests in quick succession. Neither is about this request's own size —
  * retrying with backoff, and pacing requests with a short delay, clears it.
  */
-async function fetchTagged(known) {
-  const first = new URL(`https://${HOST}/${VERSION}/${USER_ID}/tags`);
+async function fetchTagged(known, host = HOST) {
+  const first = new URL(`https://${host}/${VERSION}/${USER_ID}/tags`);
   first.searchParams.set('fields', FIELDS);
   first.searchParams.set('limit', String(PAGE_SIZE));
   first.searchParams.set('access_token', TOKEN);
@@ -154,8 +203,11 @@ async function fetchTagged(known) {
         continue;
       }
 
+      const problem = describeTokenFailure(err);
+      if (problem) throw new TokenError(problem.kind, problem.text);
+
       throw new Error(
-        `Graph API ${res.status} on /tags: ${err.message || 'unknown error'}` +
+        `Graph API ${res.status} on /tags: ${redact(err.message || 'unknown error')}` +
           (err.code ? ` (code ${err.code})` : '')
       );
     }
@@ -201,7 +253,23 @@ async function readFeed() {
   }
 }
 
+function logTokenCheck() {
+  const removed = cleanedToken.notes.length
+    ? ` Removed from the secret before use: ${cleanedToken.notes.join(', ')}.`
+    : ' No whitespace, quotes, or Bearer prefix on the secret.';
+  console.log(
+    `→ Token check: ${TOKEN_KIND}, ${TOKEN.length} characters (secret length ${cleanedToken.rawLength}).${removed}`
+  );
+  if (cleanedUser.notes.length) {
+    console.log(`→ IG_USER_ID had extra characters removed: ${cleanedUser.notes.join(', ')}.`);
+  }
+  if (cleanedHost.notes.length) {
+    console.log(`→ GRAPH_HOST had extra characters removed: ${cleanedHost.notes.join(', ')}.`);
+  }
+}
+
 async function main() {
+  logTokenCheck();
   console.log(`→ Fetching tagged posts from ${HOST}${FULL_SYNC ? ' (full sync)' : ''}`);
 
   await refreshToken();
@@ -212,7 +280,18 @@ async function main() {
   const byCode = new Map(previous.map((p) => [p.code, p]));
   console.log(`→ ${byCode.size} post(s) already in feed.json`);
 
-  const raw = await fetchTagged(new Set(byCode.keys()));
+  let raw;
+  try {
+    raw = await fetchTagged(new Set(byCode.keys()));
+  } catch (e) {
+    const expected = hostForTokenKind(TOKEN_KIND);
+    if (e instanceof TokenError && e.kind === 'malformed' && expected && expected !== HOST) {
+      console.log(`· /tags on ${HOST} rejected the token as malformed. Retrying on ${expected}, which matches the token type.`);
+      raw = await fetchTagged(new Set(byCode.keys()), expected);
+    } else {
+      throw e;
+    }
+  }
   console.log(`→ ${raw.length} post(s) returned from API`);
 
   let added = 0;
