@@ -3,6 +3,11 @@ name: Update Instagram tagged feed
 on:
   schedule:
     - cron: '0 */6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/update-feed.yml'
   workflow_dispatch:
     inputs:
       full_sync:
@@ -11,7 +16,9 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: write   # commit feed.json + media
+  issues: write     # the single "needs a human" alert
+  actions: write    # keep the schedule from being auto-disabled
 
 concurrency:
   group: update-feed
@@ -20,14 +27,43 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Boolean only. The secret values are never copied into the environment.
+      HAS_RENEW: ${{ secrets.META_APP_ID != '' && secrets.META_APP_SECRET != '' && secrets.SECRETS_PAT != '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
 
+      # Optional: only does anything if META_APP_ID, META_APP_SECRET and SECRETS_PAT exist.
+      # Swaps an expiring user token for a non-expiring Page token and stores it in IG_TOKEN.
+      - name: Renew token (optional)
+        if: ${{ env.HAS_RENEW == 'true' }}
+        continue-on-error: true
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          META_APP_ID: ${{ secrets.META_APP_ID }}
+          META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
+          NEW_TOKEN_FILE: ${{ runner.temp }}/new-token.txt
+          SECRETS_PAT: ${{ secrets.SECRETS_PAT }}
+        run: |
+          node scripts/renew-token.mjs
+          if [ -s "$NEW_TOKEN_FILE" ]; then
+            GH_TOKEN="$SECRETS_PAT" gh secret set IG_TOKEN --repo "$GITHUB_REPOSITORY" < "$NEW_TOKEN_FILE"
+            echo "IG_TOKEN secret replaced with a non-expiring token."
+            rm -f "$NEW_TOKEN_FILE"
+          fi
+
       - name: Fetch tagged posts
+        id: fetch
+        continue-on-error: true   # exit 2 = needs a human; handled below. Transient errors exit 0.
         env:
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
@@ -44,5 +80,62 @@ jobs:
             echo "No feed changes."
           else
             git commit -m "chore: update tagged feed"
-            git push
+            ok=0
+            for i in 1 2 3 4; do
+              if git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push; then
+                ok=1
+                break
+              fi
+              echo "push attempt $i failed, retrying"
+              sleep $((i * 5))
+            done
+            if [ "$ok" != 1 ]; then
+              echo "Failed to push feed update after 4 attempts."
+              exit 1
+            fi
+          fi
+
+      - name: Keep the schedule alive
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update-feed.yml/enable"
+
+      # Alert only when something truly needs a human: token dead/expired/malformed or missing secret,
+      # token about to expire, or the feed has been stale for more than 3 days. One issue, no repeats.
+      - name: Open or close the alert issue
+        env:
+          RESULT: ${{ steps.fetch.outputs.result }}
+          REASON: ${{ steps.fetch.outputs.reason }}
+          DAYS_LEFT: ${{ steps.fetch.outputs.days_left }}
+        run: |
+          set -u
+          STALE_H=$(node -e "
+            const f=JSON.parse(require('fs').readFileSync('feed.json','utf8'));
+            const updated=Date.parse(f.updated);
+            if (!Number.isFinite(updated)) { console.log(0); process.exit(0); }
+            console.log(Math.floor((Date.now()-updated)/3600000));")
+          PROBLEM=""
+          if [ "${{ steps.fetch.outcome }}" = "failure" ] || [ "$RESULT" = "needs-human" ]; then
+            PROBLEM="${REASON:-The fetch step failed and needs attention.}"
+          elif [ "$STALE_H" -gt 72 ]; then
+            PROBLEM="feed.json has not updated in ${STALE_H} hours. Meta may be failing for a reason that is not clearing on its own."
+          elif [[ "$DAYS_LEFT" =~ ^[0-9]+$ ]] && [ "$DAYS_LEFT" -le 7 ]; then
+            PROBLEM="IG_TOKEN expires in ${DAYS_LEFT} day(s) and is not being renewed automatically."
+          fi
+
+          gh label create ig-feed-alert --color B60205 --description "Instagram tagged feed needs a human" 2>/dev/null || true
+          OPEN=$(gh issue list --label ig-feed-alert --state open --json number --jq '.[0].number // empty')
+
+          if [ -n "$PROBLEM" ]; then
+            echo "::error::$PROBLEM"
+            if [ -z "$OPEN" ]; then
+              gh issue create --label ig-feed-alert \
+                --title "Instagram tagged feed needs attention" \
+                --body "$PROBLEM
+
+          Fix: replace the \`IG_TOKEN\` repository secret with a fresh token (paste it with no trailing Enter), then re-run **Update Instagram tagged feed**. This issue closes itself when the next run succeeds.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            fi
+          elif [ -n "$OPEN" ]; then
+            gh issue close "$OPEN" --comment "Recovered: the feed updated successfully on run $GITHUB_RUN_ID."
           fi

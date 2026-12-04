@@ -20,6 +20,7 @@
  */
 
 import { writeFile, readFile, mkdir, readdir, unlink, stat } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   TokenError,
@@ -40,13 +41,17 @@ const HOST = cleanedHost.value || 'graph.instagram.com';
 const VERSION = (process.env.GRAPH_VERSION || 'v21.0').trim();
 const FULL_SYNC = process.env.IG_FULL_SYNC === '1';
 
+class TransientError extends Error {}
+
 const PAGE_SIZE = 1;
 const MAX_PAGES = 2100;
 
 // Small pause between page requests, and backoff/retry on transient errors,
 // so a burst of many small requests doesn't trip Meta's rate limiting.
 const PAGE_DELAY_MS = 1500;
-const MAX_ATTEMPTS = 8;
+const MAX_ATTEMPTS = 10;
+
+const TRANSIENT_CODES = new Set([1, 2, 4, 17, 32, 341]);
 
 const ROOT = path.resolve(process.cwd());
 const MEDIA_DIR = path.join(ROOT, 'media');
@@ -72,9 +77,31 @@ function redact(text) {
   return out;
 }
 
+/** Expose a result to the workflow: ok | transient | needs-human. */
+function setOutput(key, value) {
+  if (process.env.GITHUB_OUTPUT) {
+    try {
+      appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+    } catch {
+      /* the log line is enough when the output file cannot be written */
+    }
+  }
+}
+
+/** Something only a human can fix (bad/expired/dead token, missing secret). Exit code 2. */
 function die(msg) {
   console.error(`\n✗ ${redact(msg)}\n`);
-  process.exit(1);
+  setOutput('result', 'needs-human');
+  setOutput('reason', redact(msg).replace(/\s+/g, ' ').slice(0, 400));
+  process.exit(2);
+}
+
+/** Meta/network trouble that should clear on its own. Keep the last good feed, stay green. */
+function softFail(msg) {
+  console.log(`::warning::Transient failure, keeping the last good feed.json. ${redact(msg)}`);
+  setOutput('result', 'transient');
+  setOutput('reason', redact(msg).replace(/\s+/g, ' ').slice(0, 400));
+  process.exit(0);
 }
 
 function sleep(ms) {
@@ -185,15 +212,28 @@ async function fetchTagged(known, host = HOST) {
   while (next && pages < MAX_PAGES) {
     let body;
     for (let attempt = 1; ; attempt++) {
-      const res = await fetch(next);
+      let res;
+      try {
+        res = await fetch(next, { signal: AbortSignal.timeout(30000) });
+      } catch (netErr) {
+        // DNS, reset, timeout: always transient.
+        if (attempt >= MAX_ATTEMPTS) throw new TransientError(`network error on /tags: ${netErr.message}`);
+        const wait = Math.min(60000, 3000 * attempt) + Math.floor(Math.random() * 1500);
+        console.log(
+          `  · network error on page ${pages + 1}, attempt ${attempt}/${MAX_ATTEMPTS}, retrying in ${wait}ms: ${netErr.message}`
+        );
+        await sleep(wait);
+        continue;
+      }
       body = await res.json().catch(() => ({}));
 
       if (res.ok) break;
 
       const err = body?.error || {};
-      const transient = res.status >= 500 || err.code === 1;
+      // 429, 5xx and Graph codes 1, 2, 4, 17, 32, 341 all mean "try again later".
+      const transient = res.status >= 500 || res.status === 429 || TRANSIENT_CODES.has(err.code);
       if (transient && attempt < MAX_ATTEMPTS) {
-        const wait = 3000 * attempt;
+        const wait = Math.min(60000, 3000 * attempt) + Math.floor(Math.random() * 1500);
         console.log(
           `  · transient error on page ${pages + 1}, attempt ${attempt}/${MAX_ATTEMPTS}, retrying in ${wait}ms: ${
             err.message || res.status
@@ -206,10 +246,12 @@ async function fetchTagged(known, host = HOST) {
       const problem = describeTokenFailure(err);
       if (problem) throw new TokenError(problem.kind, problem.text);
 
-      throw new Error(
+      const msg =
         `Graph API ${res.status} on /tags: ${redact(err.message || 'unknown error')}` +
-          (err.code ? ` (code ${err.code})` : '')
-      );
+        (err.code ? ` (code ${err.code})` : '');
+      // Out of retries on a transient error: soft failure. Anything else (permissions, bad field) needs a human.
+      if (transient) throw new TransientError(msg);
+      throw new Error(msg);
     }
 
     const batch = body.data || [];
@@ -236,12 +278,21 @@ async function fetchTagged(known, host = HOST) {
 }
 
 async function download(url, dest) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length < 1024) throw new Error('suspiciously small file');
-  await writeFile(dest, buf);
-  return buf.length;
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 1024) throw new Error('suspiciously small file');
+      await writeFile(dest, buf);
+      return buf.length;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 3) await sleep(2000 * attempt);
+    }
+  }
+  throw lastErr;
 }
 
 async function readFeed() {
@@ -268,11 +319,36 @@ function logTokenCheck() {
   }
 }
 
+/** Best-effort: ask Meta when this token expires and surface it to the workflow. Never fatal. */
+async function checkTokenExpiry() {
+  if (TOKEN_KIND === 'instagram-login') return; // refreshed on every run
+  try {
+    const url = new URL(`https://graph.facebook.com/${VERSION}/debug_token`);
+    url.searchParams.set('input_token', TOKEN);
+    url.searchParams.set('access_token', TOKEN);
+    const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    const d = (await res.json().catch(() => ({})))?.data;
+    if (!d) return;
+    if (!d.expires_at) {
+      console.log('· Token check: this token does not expire. Nothing to renew.');
+      setOutput('days_left', 'never');
+      return;
+    }
+    const days = Math.floor((d.expires_at * 1000 - Date.now()) / 86400000);
+    console.log(`· Token check: expires in about ${days} day(s).`);
+    setOutput('days_left', String(days));
+    if (days <= 14) console.log(`::warning::IG_TOKEN expires in ${days} day(s).`);
+  } catch (e) {
+    console.log(`· Token expiry check skipped: ${redact(e.message)}`);
+  }
+}
+
 async function main() {
   logTokenCheck();
   console.log(`→ Fetching tagged posts from ${HOST}${FULL_SYNC ? ' (full sync)' : ''}`);
 
   await refreshToken();
+  await checkTokenExpiry();
   await mkdir(MEDIA_DIR, { recursive: true });
 
   // Start from what we already have so nothing previously approved disappears.
@@ -359,4 +435,10 @@ async function main() {
   console.log(`✓ feed.json: ${posts.length} post(s) total, ${added} new`);
 }
 
-main().catch((e) => die(e.message));
+main()
+  .then(() => setOutput('result', 'ok'))
+  .catch((e) => {
+    if (e instanceof TransientError) return softFail(e.message);
+    // Token problems and anything unexpected need a human, and should be noticed rather than retried forever.
+    return die(e.message);
+  });
