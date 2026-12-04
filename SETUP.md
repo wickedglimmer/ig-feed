@@ -62,6 +62,11 @@ Repo → **Settings → Secrets and variables → Actions → New repository sec
 | `IG_TOKEN`   | the long-lived access token   |
 | `IG_USER_ID` | your Instagram user ID        |
 
+Paste the token by itself. Do not wrap it in quotes, and do not press Enter after
+it — the secret keeps a trailing newline, and that newline is sent to Meta as
+part of the token. The fetch script now strips whitespace, quotes, and a
+`Bearer ` prefix before use, and it says so in the log.
+
 If your token came from the Facebook-login flow instead, also add a
 **variable** (not a secret) named `GRAPH_HOST` set to `graph.facebook.com`.
 
@@ -80,9 +85,14 @@ stop as soon as they reach posts already collected, so they stay fast.
 Nothing is published by any of this. The Action only *collects*; what appears
 on your storefront is decided entirely in Step 6.
 
-> **Token upkeep:** the token lasts 60 days and the script extends it on every
-> run, so as long as the Action keeps running you never touch it. If the repo
-> goes quiet for over 60 days the token dies and you'd redo Step 3.
+> **Token upkeep:** an Instagram Login token (it starts with `IG`) lasts 60 days.
+> The script calls `ig_refresh_token` on every run. If Meta returns a new token
+> string, the log says so and does not print it. This Action cannot write
+> repository secrets, so `IG_TOKEN` is unchanged and keeps its original expiry.
+> A Facebook Login token (it starts with `EAA`, and `GRAPH_HOST` is
+> `graph.facebook.com`) is not refreshed that way. A page token does not expire.
+> A user token lasts about 60 days and can only be extended with the app id and
+> app secret, which this workflow does not store.
 
 ## Step 6 — Wire up Shopify
 
@@ -120,7 +130,27 @@ the taggers' accounts are private. Only public tagged posts come back.
 **Error code 100 / "nonexisting field"** — the `tags` edge isn't available on
 your token type. Add the `GRAPH_HOST` variable from Step 4.
 
-**Error code 190** — the token expired or was revoked. Redo Step 3.
+**Error code 190** — read the log line; these are different failures:
+
+- **Malformed** — the secret is not a token string. Quotes, a trailing newline,
+  or a `Bearer ` prefix are stripped automatically. If it still says malformed,
+  the value itself is wrong (truncated, or not a token). Redo Step 3 and paste
+  only the raw token.
+- **Expired** (subcode 463, or “session has expired”) — the token aged out.
+  Redo Step 3. Cleanup cannot extend it.
+- **Dead** — revoked, password change, or the session was invalidated. Redo
+  Step 3. Cleanup cannot fix it.
+
+### Replace a dead or expired token
+
+1. Open the Meta app from Step 3 and generate a new long-lived token the same
+   way (Instagram Login token, or a Facebook page token if `GRAPH_HOST` is
+   `graph.facebook.com`).
+2. Repo → **Settings → Secrets and variables → Actions → `IG_TOKEN` → Update**.
+3. Paste the token, delete any blank line after it, and save. No quotes.
+4. **Actions → Update Instagram tagged feed → Run workflow** (leave full sync
+   off). The log's “Token check” line should name the token type and show no
+   removed newline.
 
 **Images 404 on the storefront** — Pages hasn't finished deploying. Check
 Actions for the `pages-build-deployment` run.
