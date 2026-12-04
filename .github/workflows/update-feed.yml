@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: '0 */6 * * *'
   push:
-    branches: [main]
+    branches: [main, cursor/self-maintain-ig-feed-7cd3]
     paths:
       - 'scripts/**'
       - '.github/workflows/update-feed.yml'
